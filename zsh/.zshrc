@@ -34,7 +34,6 @@ plugins=(
   rust
   tmux
   git-auto-fetch
-  web-search
   zsh-autosuggestions
   zsh-syntax-highlighting
   zsh-completions
@@ -174,8 +173,78 @@ retrigger-ci() {
     echo "✓ CI retriggered successfully, no trace left in history"
 }
 
+rename-branch() {
+    if [[ $# -ne 1 ]]; then
+        echo "Usage: rename-branch <new_name>"
+        return 1
+    fi
+
+    local new_name="$1"
+    local old_name=$(git branch --show-current)
+
+    if [[ -z "$old_name" ]]; then
+        echo "Error: Not in a git repository or on detached HEAD"
+        return 1
+    fi
+
+    if [[ "$old_name" == "$new_name" ]]; then
+        echo "Error: New name is same as current branch"
+        return 1
+    fi
+
+    git branch -m "$new_name"
+    git push -u origin "$new_name"
+    git push origin --delete "$old_name"
+    echo "✓ Renamed '$old_name' → '$new_name' locally and on remote"
+}
+
+# Open VS Code workspace from ~/repos (matched by dir basename, falling back to substring match).
+# For score repos with no existing workspace file, auto-generate one that
+# bundles module_template/score/process_description alongside the repo.
+SCORE_ROOT="$HOME/repos/eclipse/score"
+SCORE_EXTRA_REPOS=(module_template score process_description)
+WORKSPACES_DIR="$HOME/repos"
+
+ws() {
+    local dir="${1:-.}"
+    local abs base ws
+    abs=$(realpath "$dir" 2>/dev/null) || abs="$dir"
+    base=$(basename "$abs")
+
+    if [[ -d "$WORKSPACES_DIR" ]]; then
+        ws="$WORKSPACES_DIR/$base.code-workspace"
+        [[ -f "$ws" ]] || ws=$(find "$WORKSPACES_DIR" -maxdepth 1 -iname "*$base*.code-workspace" -print -quit 2>/dev/null)
+    fi
+
+    if [[ -z "$ws" && "$abs" == "$SCORE_ROOT"/* ]]; then
+        mkdir -p "$WORKSPACES_DIR"
+        ws="$WORKSPACES_DIR/$base.code-workspace"
+        # Paths relative to workspace file location
+        local relpath=$(realpath --relative-to="$WORKSPACES_DIR" "$abs")
+        local folders="{\"path\":\"$relpath\"}"
+        for extra in "${SCORE_EXTRA_REPOS[@]}"; do
+            [[ "$extra" == "$base" ]] && continue
+            if [[ -d "$SCORE_ROOT/$extra" ]]; then
+                local extra_rel=$(realpath --relative-to="$WORKSPACES_DIR" "$SCORE_ROOT/$extra")
+                folders+=",{\"path\":\"$extra_rel\"}"
+            fi
+        done
+        printf '{"folders":[%s],"settings":{}}\n' "$folders" > "$ws"
+    fi
+
+    if [[ -n "$ws" && -f "$ws" ]]; then
+        command code "$ws" "${@:2}"
+    else
+        command code "$@"
+    fi
+}
+
+# QNX SDP 8.0
+export QNX_SDP_PATH="$HOME/qnx800"
+export QNX_LICENSE_PATH="$HOME/.qnx/license"
+
 # pyenv
-if command -v pyenv >/dev/null 2>&1; then
+if [[ -d "$HOME/.pyenv" ]]; then
     export PYENV_ROOT="$HOME/.pyenv"
     export PATH="$PYENV_ROOT/bin:$PATH"
     eval "$(pyenv init --path)"
