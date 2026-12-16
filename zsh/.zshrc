@@ -99,37 +99,181 @@ setopt HIST_IGNORE_SPACE
 
 # Functions
 
+# If origin was renamed on GitHub, point remote at new URL and rename dir to match.
+# Sets REPLY to the (possibly new) repo path. Pass "dry" as $2 to only report.
+_sync-repo-rename() {
+    local repo=$1 dry=$2 url host slug new_slug
+    REPLY=$repo
+    (( $+commands[gh] )) || return
+    url=$(git -C "$repo" remote get-url origin 2>/dev/null) || return
+
+    case $url in
+        git@*:*)          host=${${url#git@}%%:*}; slug=${url#*:} ;;
+        https://*|ssh://*) slug=${${url#*://}#*@}; host=${slug%%[:/]*}; slug=${slug#*/} ;;
+        *) return ;;
+    esac
+    slug=${slug%.git}
+
+    # GitHub API follows rename redirects, so full_name is the current name
+    new_slug=$(gh api --hostname "$host" "repos/$slug" --jq .full_name 2>/dev/null) || return
+    [[ -z $new_slug || ${(L)new_slug} == ${(L)slug} ]] && return
+
+    echo "  ↪ Renamed upstream: $slug → $new_slug"
+    if [[ -n $dry ]]; then
+        echo "  (dry run) would update origin and rename dir"
+        return
+    fi
+    git -C "$repo" remote set-url origin "${url/"$slug"/$new_slug}"
+
+    # Only rename dir if it still matches the old repo name
+    local new_dir=${repo:h}/${new_slug:t}
+    if [[ ${repo:t} == ${slug:t} ]]; then
+        if [[ -e $new_dir ]]; then
+            echo "  ⚠️  $new_dir exists, dir not renamed"
+        else
+            mv "$repo" "$new_dir" && REPLY=$new_dir && echo "  ↪ Moved to $new_dir"
+        fi
+    fi
+}
+
+# Usage: update-repos [-n|--dry-run]
 update-repos() {
-    local updated=()
-    local skipped_dirty=()
-    local skipped_conflict=()
+    setopt local_options no_monitor no_notify
+    local -a repos updated uptodate renamed diverged stash_conflict failed targets gone
+    local repo b cur up n tmp def dry= would=
+
+    case $1 in
+        -n|--dry-run) dry=1; would="(dry run) would " ;;
+        "") ;;
+        *) echo "Usage: update-repos [-n|--dry-run]"; return 1 ;;
+    esac
 
     echo "Scanning for repos (maxdepth 3)..."
 
-    find . -maxdepth 3 -name .git -type d | while read gitdir; do
-    repo=$(dirname "$gitdir")
-    echo "\nChecking $repo"
+    # Collect first: renaming dirs mid-find would confuse traversal
+    local gitdirs=(${(f)"$(find . -maxdepth 3 -name .git -type d)"})
 
-    if git -C "$repo" diff-index --quiet HEAD 2>/dev/null; then
-        if git -C "$repo" pull --ff-only 2>&1; then
-        echo "  ✓ Updated"
-        updated+=("$repo")
-        else
-        echo "  ⚠️  Can't fast-forward"
-        skipped_conflict+=("$repo")
+    for gitdir in $gitdirs; do
+        repo=${gitdir:h}
+        _sync-repo-rename "$repo" $dry
+        [[ $REPLY != $repo ]] && renamed+=("$repo → $REPLY")
+        repos+=("$REPLY")
+    done
+
+    # Fetch all in parallel; network is the slow part.
+    # Dry run still fetches: only remote-tracking refs change, local branches don't.
+    echo "Fetching ${#repos} repos..."
+    tmp=$(mktemp)
+    for repo in $repos; do
+        {
+            git -C "$repo" fetch --prune --quiet origin 2>/dev/null || { print -r -- "$repo" >> $tmp; return }
+            # Old clones may lack origin/HEAD; needed to find default branch
+            [[ -z $dry ]] && ! git -C "$repo" symbolic-ref -q refs/remotes/origin/HEAD >/dev/null &&
+                git -C "$repo" remote set-head origin --auto >/dev/null 2>&1
+        } &
+    done
+    wait
+    failed=(${(f)"$(<$tmp)"})
+    rm -f $tmp
+
+    for repo in $repos; do
+        if (( ${failed[(Ie)$repo]} )); then
+            echo "\n$repo\n  ⚠️  Fetch failed"
+            continue
         fi
-    else
-        echo "  ⚠️  Uncommitted changes, skipped"
-        skipped_dirty+=("$repo")
-    fi
+        echo "\n$repo"
+
+        # Default branch (origin/HEAD) + common long-lived branches + current branch
+        cur=$(git -C "$repo" symbolic-ref --short -q HEAD)
+        def=$(git -C "$repo" symbolic-ref --short -q refs/remotes/origin/HEAD)
+        def=${def#origin/}
+        targets=()
+        for b in $def main etas-main master $cur; do
+            (( ${targets[(Ie)$b]} )) && continue
+            git -C "$repo" rev-parse -q --verify "$b@{u}" >/dev/null && targets+=$b
+        done
+
+        for b in $targets; do
+            up="$b@{u}"
+            if git -C "$repo" merge-base --is-ancestor "$up" "$b"; then
+                uptodate+=("$repo ($b)")
+                continue
+            fi
+            if ! git -C "$repo" merge-base --is-ancestor "$b" "$up"; then
+                echo "  ⚠️  $b diverged from upstream"
+                diverged+=("$repo ($b)")
+                continue
+            fi
+
+            if [[ -n $dry ]]; then
+                echo "  ${would}fast-forward $b ($(git -C "$repo" rev-list --count "$b..$up") commits)"
+                updated+=("$repo ($b)")
+            elif [[ $b == $cur ]]; then
+                # Checked out: autostash so dirty trees still fast-forward
+                n=$(git -C "$repo" stash list | wc -l)
+                if git -C "$repo" merge --ff-only --autostash -q "$up"; then
+                    echo "  ✓ $b updated"
+                    updated+=("$repo ($b)")
+                    if (( $(git -C "$repo" stash list | wc -l) > n )); then
+                        echo "  ⚠️  Local changes conflicted: resolve markers, then git stash drop"
+                        stash_conflict+=("$repo")
+                    fi
+                else
+                    echo "  ⚠️  $b fast-forward failed"
+                    diverged+=("$repo ($b)")
+                fi
+            elif git -C "$repo" worktree list --porcelain | grep -qx "branch refs/heads/$b"; then
+                echo "  ⚠️  $b checked out in another worktree, skipped"
+            else
+                # Not checked out: move ref directly, no checkout needed
+                git -C "$repo" update-ref "refs/heads/$b" \
+                    "$(git -C "$repo" rev-parse "$up")" "$(git -C "$repo" rev-parse "$b")" &&
+                    echo "  ✓ $b updated" && updated+=("$repo ($b)")
+            fi
+        done
+
+        # Branches whose upstream was deleted (merged PRs etc.), excluding checked-out ones
+        for b in ${(f)"$(git -C "$repo" for-each-ref --format='%(refname:short) %(upstream:track)' refs/heads |
+                awk '$2 == "[gone]" {print $1}')"}; do
+            git -C "$repo" worktree list --porcelain | grep -qx "branch refs/heads/$b" && continue
+            gone+=("$repo"$'\t'"$b")
+        done
     done
 
     echo "\n--- Summary ---"
-    echo "Updated: ${#updated[@]}"
-    echo "Skipped (dirty): ${#skipped_dirty[@]}"
-    [ ${#skipped_dirty[@]} -gt 0 ] && printf '  %s\n' "${skipped_dirty[@]}"
-    echo "Skipped (conflict): ${#skipped_conflict[@]}"
-    [ ${#skipped_conflict[@]} -gt 0 ] && printf '  %s\n' "${skipped_conflict[@]}"
+    echo "${${dry:+Would update}:-Updated}: ${#updated[@]}"
+    [ ${#updated[@]} -gt 0 ] && printf '  %s\n' "${updated[@]}"
+    echo "Up to date: ${#uptodate[@]}"
+    echo "Renamed: ${#renamed[@]}"
+    [ ${#renamed[@]} -gt 0 ] && printf '  %s\n' "${renamed[@]}"
+    echo "Diverged: ${#diverged[@]}"
+    [ ${#diverged[@]} -gt 0 ] && printf '  %s\n' "${diverged[@]}"
+    echo "Stash conflicts (resolve, then git stash drop): ${#stash_conflict[@]}"
+    [ ${#stash_conflict[@]} -gt 0 ] && printf '  %s\n' "${stash_conflict[@]}"
+    echo "Fetch failed: ${#failed[@]}"
+    [ ${#failed[@]} -gt 0 ] && printf '  %s\n' "${failed[@]}"
+
+    (( ${#gone} )) || return 0
+    echo "\nLocal branches with deleted upstream: ${#gone}"
+    local entry
+    for entry in $gone; do
+        repo=${entry%%$'\t'*} b=${entry#*$'\t'}
+        printf '  %s: %s  (%s)\n' "$repo" "$b" "$(git -C "$repo" log -1 --format='%h %s, %cr' "$b")"
+    done
+    [[ -n $dry ]] && { echo "${would}ask to delete these"; return 0 }
+
+    # -D not -d: squash-merged branches never look merged. Recover via printed SHA + reflog.
+    local ans
+    read -r "ans?Delete all ${#gone} branches? [y/N] "
+    if [[ $ans == [yY]* ]]; then
+        for entry in $gone; do
+            repo=${entry%%$'\t'*} b=${entry#*$'\t'}
+            printf '  %s: ' "$repo"
+            git -C "$repo" branch -D "$b"
+        done
+    else
+        echo "Kept."
+    fi
 }
 
 alias gho='gh browse'
@@ -253,3 +397,5 @@ fi
 
 # Machine-local overrides (untracked). Work machines: source "$DOTFILES_DIR/zsh/work.zsh" here.
 [[ -f "$HOME/.zshrc.local" ]] && source "$HOME/.zshrc.local"
+
+if command -v wt >/dev/null 2>&1; then eval "$(command wt config shell init zsh)"; fi
