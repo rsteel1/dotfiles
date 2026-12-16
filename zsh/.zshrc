@@ -5,7 +5,7 @@ done
 unset _brew
 
 typeset -U path
-path=("$HOME/go/bin" "$HOME/.local/bin" $path)
+path=("$HOME/bin" "$HOME/go/bin" "$HOME/.local/bin" $path)
 [[ -d /snap/bin ]] && path+=(/snap/bin)
 export PATH
 
@@ -27,13 +27,11 @@ plugins=(
   sudo
   extract
   copypath
-  aliases
   docker
   docker-compose
   python
   rust
   tmux
-  git-auto-fetch
   zsh-autosuggestions
   zsh-syntax-highlighting
   zsh-completions
@@ -279,47 +277,20 @@ update-repos() {
 alias gho='gh browse'
 
 retrigger-ci() {
-    echo "Retriggering CI..."
-
-    # Check if we're in a git repo
-    if ! git status &>/dev/null; then
-        echo "Error: Not in a git repository"
+    git rev-parse --git-dir &>/dev/null || { echo "Error: Not in a git repository"; return 1; }
+    if ! git diff --quiet || ! git diff --cached --quiet; then
+        echo "Error: uncommitted changes; commit or stash first"
         return 1
     fi
-
-    # Get current branch
-    local current_branch=$(git branch --show-current)
-
-    # Store current HEAD
-    local original_head=$(git rev-parse HEAD)
-
-    # Create empty commit
-    git commit --allow-empty -m "Retrigger CI"
-
-    # Push to trigger CI
-    echo "Pushing empty commit..."
-    if ! git push; then
-        echo "Error: Failed to push"
-        git reset --hard "$original_head"
-        return 1
-    fi
-
-    # Revert to original state
-    echo "Reverting to original state..."
-    git reset --hard "$original_head"
-
-    # Force push to remove the empty commit from history
-    if ! git push --force; then
-        echo "Error: Failed to force push. Empty commit remains in remote history."
-        return 1
-    fi
-
-    echo "✓ CI retriggered successfully, no trace left in history"
+    # Amend (new SHA, same content) so CI re-runs without leaving an empty commit in history
+    git commit --amend --no-edit --allow-empty && git push --force-with-lease
 }
 
 rename-branch() {
+    local force=0
+    [[ $1 == -f ]] && { force=1; shift; }
     if [[ $# -ne 1 ]]; then
-        echo "Usage: rename-branch <new_name>"
+        echo "Usage: rename-branch [-f] <new_name>"
         return 1
     fi
 
@@ -336,56 +307,19 @@ rename-branch() {
         return 1
     fi
 
+    # GitHub closes an open PR when its head branch is deleted
+    local pr
+    pr=$(gh pr view "$old_name" --json state,number -q 'select(.state == "OPEN") | .number' 2>/dev/null)
+    if [[ -n $pr ]] && (( ! force )); then
+        echo "Error: renaming closes PR #$pr; use -f to proceed"
+        return 1
+    fi
+
     git branch -m "$new_name"
     git push -u origin "$new_name"
     git push origin --delete "$old_name"
     echo "✓ Renamed '$old_name' → '$new_name' locally and on remote"
 }
-
-# Open VS Code workspace from ~/repos (matched by dir basename, falling back to substring match).
-# For score repos with no existing workspace file, auto-generate one that
-# bundles module_template/score/process_description alongside the repo.
-SCORE_ROOT="$HOME/repos/eclipse/score"
-SCORE_EXTRA_REPOS=(module_template score process_description)
-WORKSPACES_DIR="$HOME/repos"
-
-ws() {
-    local dir="${1:-.}"
-    local abs base ws
-    abs=$(realpath "$dir" 2>/dev/null) || abs="$dir"
-    base=$(basename "$abs")
-
-    if [[ -d "$WORKSPACES_DIR" ]]; then
-        ws="$WORKSPACES_DIR/$base.code-workspace"
-        [[ -f "$ws" ]] || ws=$(find "$WORKSPACES_DIR" -maxdepth 1 -iname "*$base*.code-workspace" -print -quit 2>/dev/null)
-    fi
-
-    if [[ -z "$ws" && "$abs" == "$SCORE_ROOT"/* ]]; then
-        mkdir -p "$WORKSPACES_DIR"
-        ws="$WORKSPACES_DIR/$base.code-workspace"
-        # Paths relative to workspace file location
-        local relpath=$(realpath --relative-to="$WORKSPACES_DIR" "$abs")
-        local folders="{\"path\":\"$relpath\"}"
-        for extra in "${SCORE_EXTRA_REPOS[@]}"; do
-            [[ "$extra" == "$base" ]] && continue
-            if [[ -d "$SCORE_ROOT/$extra" ]]; then
-                local extra_rel=$(realpath --relative-to="$WORKSPACES_DIR" "$SCORE_ROOT/$extra")
-                folders+=",{\"path\":\"$extra_rel\"}"
-            fi
-        done
-        printf '{"folders":[%s],"settings":{}}\n' "$folders" > "$ws"
-    fi
-
-    if [[ -n "$ws" && -f "$ws" ]]; then
-        command code "$ws" "${@:2}"
-    else
-        command code "$@"
-    fi
-}
-
-# QNX SDP 8.0
-export QNX_SDP_PATH="$HOME/qnx800"
-export QNX_LICENSE_PATH="$HOME/.qnx/license"
 
 # pyenv
 if [[ -d "$HOME/.pyenv" ]]; then

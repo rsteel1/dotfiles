@@ -17,6 +17,9 @@ done
 
 need_cmd() { command -v "$1" >/dev/null 2>&1; }
 
+# Devcontainers (VS Code runs install.sh non-interactively): keep the image's own toolchain
+in_container() { [[ -f /.dockerenv || -f /run/.containerenv || -n "${REMOTE_CONTAINERS:-}${CODESPACES:-}" ]]; }
+
 install_apt() {
   if need_cmd sudo; then
     sudo apt-get update
