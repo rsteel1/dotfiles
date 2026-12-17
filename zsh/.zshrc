@@ -79,10 +79,6 @@ precmd_wt_title() {
 # Only add once
 [[ -z ${precmd_functions[(r)precmd_wt_title]} ]] && precmd_functions+=(precmd_wt_title)
 
-export NVM_DIR="$HOME/.nvm"
-[ -s "$NVM_DIR/nvm.sh" ] && \. "$NVM_DIR/nvm.sh"  # This loads nvm
-[ -s "$NVM_DIR/bash_completion" ] && \. "$NVM_DIR/bash_completion"  # This loads nvm bash_completion
-
 # Persistent history (devcontainers may mount /commandhistory)
 if [[ -d /commandhistory ]]; then
     export HISTFILE=/commandhistory/.zsh_history
@@ -321,15 +317,10 @@ rename-branch() {
     echo "✓ Renamed '$old_name' → '$new_name' locally and on remote"
 }
 
-# pyenv
-if [[ -d "$HOME/.pyenv" ]]; then
-    export PYENV_ROOT="$HOME/.pyenv"
-    export PATH="$PYENV_ROOT/bin:$PATH"
-    eval "$(pyenv init --path)"
-    eval "$(pyenv init -)"
-fi
-
 # Machine-local overrides (untracked). Work machines: source "$DOTFILES_DIR/zsh/work.zsh" here.
 [[ -f "$HOME/.zshrc.local" ]] && source "$HOME/.zshrc.local"
+
+# mise (node/python/...): after all PATH edits so its tools stay first
+[[ -x "$HOME/.local/bin/mise" ]] && eval "$("$HOME/.local/bin/mise" activate zsh)"
 
 if command -v wt >/dev/null 2>&1; then eval "$(command wt config shell init zsh)"; fi
